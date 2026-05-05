@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+#
+# Pre-commit hook: PHP lint + PHPCS (WordPress Coding Standards) on staged files.
+#
+# Install:
+#   ln -sf ../../woocommerce/scripts/pre-commit .git/hooks/pre-commit
+#
+# Or run: cd woocommerce && composer run install-hooks
+#
+
+set -euo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+PHPCS_BIN="${REPO_ROOT}/woocommerce/vendor/bin/phpcs"
+
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[0;33m'
+NC='\033[0m'
+
+# Get staged PHP files under woocommerce/ (exclude deleted files).
+STAGED_PHP_FILES=$(git diff --cached --name-only --diff-filter=d -- '*.php' | grep '^woocommerce/' | grep -v '^woocommerce/vendor/' | grep -v '^woocommerce/tests/' || true)
+
+if [ -z "${STAGED_PHP_FILES}" ]; then
+	echo -e "${GREEN}No staged PHP files to check.${NC}"
+	exit 0
+fi
+
+FILE_COUNT=$(echo "${STAGED_PHP_FILES}" | wc -l | tr -d ' ')
+echo -e "${YELLOW}Running pre-commit checks on ${FILE_COUNT} PHP file(s)...${NC}"
+
+PASS=true
+
+# ─── Step 1: PHP Syntax Check ────────────────────────────────────────────────
+echo ""
+echo ">> PHP Lint (syntax check)..."
+for FILE in ${STAGED_PHP_FILES}; do
+	# Lint the staged version, not the working copy.
+	if ! LINT_OUTPUT=$(git show ":${FILE}" | php -l 2>&1); then
+		echo -e "${RED}  SYNTAX ERROR: ${FILE}${NC}"
+		echo "  ${LINT_OUTPUT}"
+		PASS=false
+	fi
+done
+
+if [ "${PASS}" = true ]; then
+	echo -e "${GREEN}  All files passed syntax check.${NC}"
+fi
+
+# ─── Step 2: PHPCS (WordPress Coding Standards) ──────────────────────────────
+echo ""
+echo ">> PHPCS (coding standards)..."
+
+if [ ! -x "${PHPCS_BIN}" ]; then
+	echo -e "${RED}  phpcs not found at ${PHPCS_BIN}${NC}"
+	echo "  Run: cd woocommerce && composer install"
+	exit 1
+fi
+
+# Extract staged file contents to a temp directory so PHPCS checks exactly
+# what will be committed, not the working tree.
+TMPDIR=$(mktemp -d)
+trap 'rm -rf "${TMPDIR}"' EXIT
+
+for FILE in ${STAGED_PHP_FILES}; do
+	RELATIVE="${FILE#woocommerce/}"
+	mkdir -p "${TMPDIR}/$(dirname "${RELATIVE}")"
+	git show ":${FILE}" > "${TMPDIR}/${RELATIVE}"
+done
+
+# Copy the phpcs config so relative paths resolve correctly.
+cp "${REPO_ROOT}/woocommerce/phpcs.xml.dist" "${TMPDIR}/phpcs.xml.dist"
+
+PHPCS_OUTPUT=$("${PHPCS_BIN}" --standard="${TMPDIR}/phpcs.xml.dist" "${TMPDIR}" 2>&1) || {
+	echo -e "${RED}  PHPCS found violations:${NC}"
+	echo "${PHPCS_OUTPUT}"
+	echo ""
+	echo -e "${YELLOW}  TIP: Run 'cd woocommerce && vendor/bin/phpcbf' to auto-fix.${NC}"
+	PASS=false
+}
+
+if [ "${PASS}" = true ]; then
+	echo -e "${GREEN}  All files passed PHPCS.${NC}"
+fi
+
+# ─── Step 3: Version Consistency Check ────────────────────────────────────────
+# Ensure plugin header, define(), and readme.txt Stable tag all match.
+STAGED_ALL=$(git diff --cached --name-only --diff-filter=d || true)
+PLUGIN_FILE="${REPO_ROOT}/woocommerce/psifi-gateway.php"
+README_FILE="${REPO_ROOT}/woocommerce/readme.txt"
+
+if echo "${STAGED_ALL}" | grep -qE '(woocommerce/psifi-gateway\.php|woocommerce/readme\.txt)'; then
+	echo ""
+	echo ">> Version consistency check..."
+
+	HEADER_VER=$(git show ":woocommerce/psifi-gateway.php" 2>/dev/null | sed -n "s/^.*Version:[[:space:]]*\([0-9.]*\).*/\1/p" | head -1)
+	DEFINE_VER=$(git show ":woocommerce/psifi-gateway.php" 2>/dev/null | sed -n "s/.*PSIFI_GATEWAY_VERSION.*'\([0-9.]*\)'.*/\1/p" | head -1)
+	README_VER=$(git show ":woocommerce/readme.txt" 2>/dev/null | sed -n "s/^Stable tag:[[:space:]]*\([0-9.]*\).*/\1/p" | head -1)
+
+	if [ -n "${HEADER_VER}" ] && [ -n "${DEFINE_VER}" ] && [ "${HEADER_VER}" != "${DEFINE_VER}" ]; then
+		echo -e "${RED}  Version mismatch: plugin header (${HEADER_VER}) != define (${DEFINE_VER})${NC}"
+		PASS=false
+	fi
+
+	if [ -n "${HEADER_VER}" ] && [ -n "${README_VER}" ] && [ "${HEADER_VER}" != "${README_VER}" ]; then
+		echo -e "${RED}  Version mismatch: plugin header (${HEADER_VER}) != readme.txt Stable tag (${README_VER})${NC}"
+		PASS=false
+	fi
+
+	if [ "${PASS}" = true ]; then
+		echo -e "${GREEN}  Versions consistent: ${HEADER_VER:-n/a}${NC}"
+	fi
+fi
+
+# ─── Result ───────────────────────────────────────────────────────────────────
+echo ""
+if [ "${PASS}" = true ]; then
+	echo -e "${GREEN}All pre-commit checks passed.${NC}"
+	exit 0
+else
+	echo -e "${RED}Pre-commit checks failed. Fix issues above before committing.${NC}"
+	exit 1
+fi
